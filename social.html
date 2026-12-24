@@ -95,16 +95,12 @@ dialog form{display:flex;justify-content:flex-end;gap:8px}
 
 #favorite{white-space:nowrap;flex-shrink:0}
 #chapter{max-width:205px;min-width:0}
-#record-tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 #progress-dialog{width:min(490px,calc(100% - 28px));max-width:none}
 #progress-dialog h3{margin-top:14px;font-size:16px}
 #progress-dialog p{margin:6px 0 10px}
 #history-details{margin-top:11px;font-size:13px}
 #history-details summary{cursor:pointer;color:var(--accent-dark)}
 #history-list{max-height:180px;overflow:auto;padding-left:24px}
-#connect-progress{display:grid;gap:6px;grid-template-columns:minmax(0,1fr) auto;justify-content:stretch;margin-bottom:10px}
-#connect-progress label{grid-column:1/-1;font-size:13px}
-#github-token{width:100%;font:inherit;border:1px solid var(--line);border-radius:9px;padding:8px;min-width:0}
 .explanation{width:100%;padding-top:7px;border-top:1px solid #22664c33;font-size:14px;color:var(--ink);line-height:1.65}
 .explanation #reference{display:block;margin-top:4px;color:var(--muted);font-size:12px}
 .brand a{color:inherit;text-decoration:none}
@@ -183,10 +179,8 @@ dialog form{display:flex;justify-content:flex-end;gap:8px}
   <input type="file" id="progress-file" accept="application/json,.json" hidden>
   <section id="online-settings">
     <h3>跨设备同步</h3>
-    <p>在电脑和手机上分别连接。同一浏览会话内，三门课共用连接。</p>
-    <p><a href="https://github.com/settings/personal-access-tokens/new?name=Course+Practice&target_name=rosngagsud&contents=write" target="_blank" rel="noopener noreferrer">在 GitHub 创建令牌</a>，选择仅访问 <strong>course-practice-progress</strong>，Contents 设为读写。</p>
-    <form id="connect-progress"><label for="github-token">GitHub 细粒度令牌</label><input id="github-token" type="password" autocomplete="off" required placeholder="github_pat_…"><button class="primary">连接</button></form>
-    <div class="actions"><button type="button" class="page-btn" id="sync-now">立即同步</button><button type="button" class="page-btn" id="disconnect" hidden>断开连接</button></div>
+    <p id="online-instructions"></p>
+    <div class="actions"><button type="button" class="page-btn" id="sync-now" hidden>立即同步</button><button type="button" class="page-btn" id="copy-sync-link" hidden>复制专属入口</button></div>
   </section>
   <p id="progress-status" role="status">本机模式</p>
 </dialog>
@@ -513,14 +507,17 @@ document.addEventListener('keydown', event => {
   }
 });
 const progressKey = key + ':history-v2';
-const sessionKey = 'course-practice:github-session';
-const progressRepo = 'rosngagsud/course-practice-progress';
+const sessionKey = 'course-practice:shared-link-v1';
+const remoteURL = 'https://course-practice-sync.autumnzebu.chatgpt.site/v1/progress/' + courseId;
+const homeURL = 'https://rosngagsud.github.io/course-practice/';
+const keyPattern = /^[A-Za-z0-9_-]{43}$/;
+const knownRemote = new Set();
+let remoteCursor = 0;
 const fields = ['attempts', 'wrong', 'saved'];
-const remoteURL = 'https://api.github.com/repos/' + progressRepo + '/contents/' + courseId + '.json';
 let journal = new Map();
 let tracked = Object.fromEntries(fields.map(field => [field, {...state[field]}]));
 let lastTime = 0;
-let token = '';
+let syncKey = '';
 let synced = false;
 let busy = false;
 let syncTimer;
@@ -589,9 +586,19 @@ function initProgress() {
     const stored = localStorage.getItem(progressKey);
     if (stored) addEvents(JSON.parse(stored).events);
     else addEvents(fromLegacy(state));
-    if (location.protocol === 'https:') token = sessionStorage.getItem(sessionKey) || '';
   } catch {
     addEvents(fromLegacy(state));
+  }
+  if (location.protocol === 'https:' && location.origin === new URL(homeURL).origin) {
+    const fragmentKey = new URLSearchParams(location.hash.slice(1)).get('sync') || '';
+    let savedKey = '';
+    try { savedKey = sessionStorage.getItem(sessionKey) || ''; } catch {}
+    syncKey = keyPattern.test(fragmentKey) ? fragmentKey : keyPattern.test(savedKey) ? savedKey : '';
+    if (syncKey) {
+      try { sessionStorage.setItem(sessionKey, syncKey); } catch {}
+      const backlink = document.querySelector('.brand a');
+      if (backlink) backlink.href = homeURL + '#sync=' + syncKey;
+    }
   }
   restoreLatest();
 }
@@ -620,7 +627,7 @@ function recordChanges() {
     }
   }
   restoreLatest();
-  if (changed) scheduleSync(2000);
+  if (changed) { synced = false; scheduleSync(650); }
   writeHistory();
   updateProgressUI();
 }
@@ -630,8 +637,12 @@ function updateProgressUI() {
   $('history-count').textContent = '已留存 ' + history + ' 条作答';
   $('storage-status').textContent = canStore ? '记录保存在本机' : '本机存储不可用，可立即导出';
   $('progress-status').textContent = errorMessage || (busy ? '正在同步…' :
-    !token ? '本机模式' : synced ? '已连接 GitHub' : '待同步');
-  $('disconnect').hidden = !token;
+    !syncKey ? '本机模式' : synced ? '已同步' : '待同步');
+  $('sync-now').hidden = !syncKey;
+  $('copy-sync-link').hidden = !syncKey;
+  $('online-instructions').textContent = syncKey
+    ? '打开同一个专属入口，就能在其他设备接着刷。'
+    : '打开你的专属入口，即可自动同步。';
   if ($('history-details').open) renderHistory();
 }
 
@@ -656,29 +667,15 @@ $('history-details').addEventListener('toggle', () => {
 });
 
 function scheduleSync(delay) {
-  if (!token || location.protocol !== 'https:') return;
+  if (!syncKey) return;
   clearTimeout(syncTimer);
   syncTimer = setTimeout(syncProgress, delay);
 }
 
-function base64Encode(value) {
-  const bytes = new TextEncoder().encode(value);
-  let output = '';
-  for (let offset = 0; offset < bytes.length; offset += 8192) {
-    output += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
-  }
-  return btoa(output);
-}
-
-function base64Decode(value) {
-  return new TextDecoder().decode(Uint8Array.from(atob(value), char => char.charCodeAt(0)));
-}
-
-async function githubRequest(url, method, body, credential = token) {
-  return fetch(url, {
+async function requestProgress(method, path = '', body) {
+  return fetch(remoteURL + path, {
     method,
-    headers:{Accept:'application/vnd.github+json', Authorization:'Bearer ' + credential,
-             'X-GitHub-Api-Version':'2022-11-28', ...(body ? {'Content-Type':'application/json'} : {})},
+    headers:{'X-Practice-Key':syncKey, ...(body ? {'Content-Type':'application/json'} : {})},
     body:body ? JSON.stringify(body) : undefined,
     cache:'no-store',
     referrerPolicy:'no-referrer',
@@ -686,52 +683,65 @@ async function githubRequest(url, method, body, credential = token) {
   });
 }
 
+async function readServerProgress() {
+  for (;;) {
+    const response = await requestProgress('GET', '?after=' + remoteCursor);
+    if (!response.ok) throw new Error(response.status === 401
+      ? '这个同步链接无法使用，记录仍在本机。' : '暂时没能读取云端记录，稍后会重试。');
+    const batch = await response.json();
+    if (!Number.isSafeInteger(batch.cursor) || batch.cursor < remoteCursor ||
+        (batch.more && batch.cursor === remoteCursor) || !Array.isArray(batch.events) ||
+        batch.events.some(event => !validEvent(event))) {
+      throw new Error('云端记录格式异常，当前作答已保留。');
+    }
+    addEvents(batch.events);
+    for (const event of batch.events) knownRemote.add(event.id);
+    remoteCursor = batch.cursor;
+    if (!batch.more) return;
+  }
+}
+
 async function syncProgress() {
-  if (!token || busy) return false;
-  const credential = token;
+  if (!syncKey || busy) return false;
   busy = true;
   errorMessage = '';
   updateProgressUI();
+  const initialId = currentId;
+  const hadAttempts = Object.keys(state.attempts).length > 0;
   try {
-    for (let tries = 0; tries < 4; tries++) {
-      const response = await githubRequest(remoteURL, 'GET', null, credential);
-      if (token !== credential) return false;
-      if (!response.ok) {
-        if (response.status === 404) throw new Error('无法访问私有记录仓库，请检查令牌的仓库选择和 Contents 权限。');
-        throw new Error('GitHub 读取失败（' + response.status + '），记录仍在本机。');
-      }
-      const blob = await response.json();
-      const incoming = JSON.parse(base64Decode(blob.content));
-      if (incoming.version !== 2 || incoming.course !== courseId ||
-          !Array.isArray(incoming.events) || incoming.events.some(event => !validEvent(event))) {
-        throw new Error('云端记录格式异常，已暂停写入并保留本机记录。');
-      }
-      const remoteIds = new Set(incoming.events.map(event => event.id));
-      try { importStored(); } catch {}
-      addEvents(incoming.events);
-      restoreLatest();
-      writeHistory();
-      persistState();
+    await readServerProgress();
+    try { importStored(); } catch {}
+    restoreLatest();
+    writeHistory();
+    persistState();
+    if (!current() && mode !== 'practice') {
+      collection = bank.filter(q => state[mode][q.id]);
+      rebuild();
+    } else if (current() && !hadAttempts && !selection && !showSummary && currentId === initialId && result(current())) {
+      const unanswered = scope.find(question => !result(question));
+      if (unanswered) go(unanswered.id);
+      else render();
+    } else {
       render();
-      if ([...journal.keys()].some(id => !remoteIds.has(id))) {
-        const outgoing = [...journal.values()];
-        const upload = await githubRequest(remoteURL, 'PUT', {
-          message:'同步练习记录', sha:blob.sha,
-          content:base64Encode(JSON.stringify({version:2, course:courseId, events:outgoing}))
-        }, credential);
-        if (token !== credential) return false;
-        if (upload.status === 409 || upload.status === 422) continue;
-        if (!upload.ok) throw new Error('GitHub 写入失败（' + upload.status + '），记录仍在本机。');
-        if (journal.size !== outgoing.length) scheduleSync(1500);
-      }
-      synced = true;
-      return true;
     }
-    throw new Error('遇到其他设备同时更新，下一次同步会继续合并。');
+    const pending = [...journal.values()].filter(event => !knownRemote.has(event.id));
+    for (let start = 0; start < pending.length; start += 100) {
+      const events = pending.slice(start, start + 100);
+      const response = await requestProgress('POST', '', {events});
+      if (!response.ok) throw new Error('暂时没能同步新作答，记录仍在本机。');
+      const saved = await response.json();
+      if (!Array.isArray(saved.accepted) || events.some(event => !saved.accepted.includes(event.id))) {
+        throw new Error('云端未确认收到记录，稍后会重试。');
+      }
+      for (const event of events) knownRemote.add(event.id);
+    }
+    synced = [...journal.keys()].every(id => knownRemote.has(id));
+    if (!synced) scheduleSync(100);
+    return true;
   } catch (error) {
     synced = false;
     errorMessage = error instanceof TypeError || error.name === 'TimeoutError'
-      ? '暂时无法连接 GitHub，记录仍在本机。' : error.message;
+      ? '暂时没有连上同步服务，记录仍在本机。' : error.message;
     return false;
   } finally {
     busy = false;
@@ -774,28 +784,27 @@ $('progress-file').addEventListener('change', async event => {
     updateProgressUI();
   }
 });
-$('connect-progress').addEventListener('submit', async event => {
-  event.preventDefault();
-  const nextToken = $('github-token').value.trim();
-  if (!nextToken.startsWith('github_pat_')) {
-    errorMessage = '请输入只授权给私有记录仓库的细粒度令牌。';
-    updateProgressUI();
-    return;
-  }
-  token = nextToken;
-  $('github-token').value = '';
-  if (await syncProgress()) {
-    try { sessionStorage.setItem(sessionKey, token); } catch {}
-  }
-});
 $('sync-now').addEventListener('click', () => syncProgress());
-$('disconnect').addEventListener('click', () => {
-  token = '';
-  synced = false;
-  errorMessage = '';
-  clearTimeout(syncTimer);
-  try { sessionStorage.removeItem(sessionKey); } catch {}
+$('copy-sync-link').addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(homeURL + '#sync=' + syncKey);
+    errorMessage = '已复制专属入口。';
+  } catch {
+    errorMessage = '可从浏览器地址栏复制专属入口。';
+  }
   updateProgressUI();
+});
+window.addEventListener('pagehide', () => {
+  if (!syncKey) return;
+  const events = [...journal.values()].filter(event => !knownRemote.has(event.id)).slice(0, 100);
+  if (!events.length) return;
+  fetch(remoteURL, {
+    method:'POST',
+    headers:{'Content-Type':'application/json', 'X-Practice-Key':syncKey},
+    body:JSON.stringify({events}),
+    referrerPolicy:'no-referrer',
+    keepalive:true,
+  }).catch(() => {});
 });
 $('online-settings').hidden = location.protocol !== 'https:';
 window.addEventListener('online', () => scheduleSync(50));
